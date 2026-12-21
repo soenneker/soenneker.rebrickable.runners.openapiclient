@@ -16,7 +16,7 @@ using Soenneker.OpenApi.Fixer.Abstract;
 using Soenneker.Utils.Directory.Abstract;
 using Soenneker.Utils.File.Abstract;
 using Soenneker.Utils.File.Download.Abstract;
-using Soenneker.Utils.Json;
+using System.Text.Json;
 using System.Collections.Generic;
 
 namespace Soenneker.Rebrickable.Runners.OpenApiClient.Utils;
@@ -24,6 +24,11 @@ namespace Soenneker.Rebrickable.Runners.OpenApiClient.Utils;
 ///<inheritdoc cref="IFileOperationsUtil"/>
 public sealed class FileOperationsUtil : IFileOperationsUtil
 {
+    private static readonly Action<ILogger, string, Exception?> _fileDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted file: {FilePath}");
+    private static readonly Action<ILogger, string, Exception?> _directoryDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted empty directory: {DirectoryPath}");
+
     private readonly ILogger<FileOperationsUtil> _logger;
     private readonly IGitUtil _gitUtil;
     private readonly IDotnetUtil _dotnetUtil;
@@ -60,12 +65,9 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         string? filePath = await _fileDownloadUtil.Download("https://rebrickable.com/api/v3/swagger/?format=openapi",
             targetFilePath, fileExtension: ".json", cancellationToken: cancellationToken);
 
-        string content = await _fileUtil.Read(filePath, cancellationToken: cancellationToken);
-
-        using System.Text.Json.JsonDocument document = System.Text.Json.JsonDocument.Parse(content);
-        string formatted = JsonUtil.Serialize(document, FormattingJsonContext.Default.JsonDocument);
-
-        await _fileUtil.Write(filePath, formatted, cancellationToken: cancellationToken);
+        if (filePath is null)
+            throw new InvalidOperationException("Rebrickable specification download failed.");
+        await FormatDocument(filePath, filePath, cancellationToken);
         await _openApiFixer.Fix(targetFilePath, fixedFilePath, cancellationToken);
 
 
@@ -76,9 +78,9 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         await DeleteAllExceptCsproj(srcDirectory, cancellationToken);
 
         await _kiotaUtil.Generate(fixedFilePath, "RebrickableOpenApiClient", Constants.Library, gitDirectory, cancellationToken).NoSync();
-        await _openApiFixer.SanitizeGeneratedEnumMembers(Path.Combine(gitDirectory, "src", Constants.Library), cancellationToken).NoSync();
+        await _openApiFixer.SanitizeGeneratedEnumMembers(srcDirectory, cancellationToken).NoSync();
 
-        await BuildAndPush(gitDirectory, cancellationToken).NoSync();
+        await BuildAndPush(gitDirectory, srcDirectory, cancellationToken).NoSync();
     }
 
     /// <summary>
@@ -106,8 +108,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     try
                     {
                         await _fileUtil.Delete(file, ignoreMissing: true, log: false, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted file: {FilePath}", file);
+                        _fileDeleted(_logger, file, null);
                     }
                     catch (Exception ex)
                     {
@@ -128,8 +129,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted empty directory: {DirectoryPath}", dir);
+                        _directoryDeleted(_logger, dir, null);
                     }
                 }
                 catch (Exception ex)
@@ -144,13 +144,31 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         }
     }
 
-    private async ValueTask BuildAndPush(string gitDirectory, CancellationToken cancellationToken)
+    private async ValueTask FormatDocument(string source, string destination, CancellationToken cancellationToken)
     {
-        string projFilePath = Path.Combine(gitDirectory, "src", Constants.Library, $"{Constants.Library}.csproj");
+        JsonDocument document;
+        await using (FileStream stream = _fileUtil.OpenRead(source))
+        {
+            int first = stream.ReadByte();
+            stream.Position = 0;
+            document = first is 0xff or 0xfe or 0
+                ? JsonDocument.Parse(await _fileUtil.Read(source, cancellationToken: cancellationToken))
+                : await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+        }
 
-        await _dotnetUtil.Restore(projFilePath, cancellationToken: cancellationToken);
+        using (document)
+        {
+            await _fileUtil.WriteAtomically(destination,
+                (stream, token) => new ValueTask(JsonSerializer.SerializeAsync(stream, document, FormattingJsonContext.Default.JsonDocument, token)),
+                cancellationToken: cancellationToken);
+        }
+    }
 
-        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", false, cancellationToken: cancellationToken);
+    private async ValueTask BuildAndPush(string gitDirectory, string srcDirectory, CancellationToken cancellationToken)
+    {
+        string projFilePath = Path.Combine(srcDirectory, Constants.Library + ".csproj");
+
+        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", restore: true, cancellationToken: cancellationToken);
 
         if (!successful)
         {
