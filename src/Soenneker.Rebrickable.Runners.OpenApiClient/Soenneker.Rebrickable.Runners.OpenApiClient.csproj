@@ -52,6 +52,6 @@
         <PackageReference Include="Soenneker.Managers.Runners" Version="11.0.2902" />
         <PackageReference Include="Soenneker.OpenApi.Fixer" Version="11.0.517" />
         <PackageReference Include="Soenneker.Utils.File.Download" Version="11.0.1966" />
-        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2878" />
+        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2879" />
     </ItemGroup>
 </Project>
